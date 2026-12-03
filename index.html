@@ -10,10 +10,7 @@
 <link rel="manifest" href="manifest.json">
 <link rel="apple-touch-icon" href="apple-touch-icon.png">
 <link rel="icon" type="image/png" href="icon-192.png">
-<!-- Скрипт Telegram лежит рядом с календарём: telegram.org в России бывает недоступен,
-     и тогда календарь висел на белом экране. Если копии вдруг нет — берём с telegram.org -->
-<script src="telegram-web-app.js"></script>
-<script>if (!window.Telegram) document.write('<script src="https://telegram.org/js/telegram-web-app.js"><\/script>');</script>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
 <title>Молодежь DJ календарь</title>
 <style>
   :root {
@@ -756,18 +753,8 @@ const PUSHED_KEY = `mdjcal.pushedAt.v2.tg${TG_USER}`;
 let serverState = ''; // '', 'sending', 'ok', 'error'
 
 async function api(action, payload = {}) {
-  // Если таблица не ответила за 25 секунд — считаем, что связи нет, а не висим бесконечно
-  const ctrl = window.AbortController ? new AbortController() : null;
-  const timer = ctrl && setTimeout(() => ctrl.abort(), 25000);
-  let data;
-  try {
-    const res = await fetch(SERVER_URL, { method: 'POST', body: JSON.stringify({ action, initData: tg.initData, ...payload }), signal: ctrl ? ctrl.signal : undefined });
-    data = await res.json();
-  } catch (e) {
-    throw new Error(e && e.name === 'AbortError' ? 'timeout' : 'network');
-  } finally {
-    clearTimeout(timer);
-  }
+  const res = await fetch(SERVER_URL, { method: 'POST', body: JSON.stringify({ action, initData: tg.initData, ...payload }) });
+  const data = await res.json();
   setLocked(data.error === 'blocked');
   if (!data.ok) throw new Error(data.error || 'server');
   if (data.wipe) wipeAfterRemoval(String(data.wipe));
@@ -1850,19 +1837,11 @@ if (tg) {
   fixControls();
   if (tg.onEvent) ['fullscreenChanged', 'contentSafeAreaChanged', 'safeAreaChanged'].forEach(ev => tg.onEvent(ev, fixControls));
 }
-// Облако Telegram иногда не отвечает вовсе. Ждём его не дольше пары секунд, а потом всё равно
-// забираем свежие данные из таблицы. Если облако ответит позже — сверяемся с таблицей ещё раз.
-function cloudThenServer() {
-  let late = false;
-  const pulled = cloudPull().catch(() => {});
-  pulled.then(() => { if (late) serverHello(); });
-  return Promise.race([pulled, new Promise(r => setTimeout(() => { late = true; r(); }, 2500))]).then(serverHello);
-}
-cloudThenServer().then(() => { if (tab === 'sched') loadSchedule(); });
+cloudPull().then(serverHello).then(() => { if (tab === 'sched') loadSchedule(); });
 // Вернулись в приложение (например, после правок на другом устройстве) — подтягиваем свежие данные
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState !== 'visible') return;
-  cloudThenServer();
+  cloudPull().then(serverHello);
   if (adminOpen) loadAdmin();
   if (tab === 'sched') loadSchedule();
 });

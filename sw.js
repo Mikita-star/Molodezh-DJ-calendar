@@ -1,7 +1,7 @@
 // Офлайн-режим: страница берётся из сети, если она есть (так подтягиваются обновления),
 // иначе из кэша. Данные календаря хранятся отдельно и кэш их не трогает.
-const CACHE = 'mdjcal-v2';
-const FILES = ['./', './index.html', './telegram-web-app.js', './manifest.json', './apple-touch-icon.png', './icon-192.png', './icon-512.png'];
+const CACHE = 'mdjcal-v1';
+const FILES = ['./', './index.html', './manifest.json', './apple-touch-icon.png', './icon-192.png', './icon-512.png'];
 
 self.addEventListener('install', e => {
   e.waitUntil(caches.open(CACHE).then(c => c.addAll(FILES)).then(() => self.skipWaiting()));
