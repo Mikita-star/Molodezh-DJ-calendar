@@ -363,6 +363,13 @@ function withNick(res, user) {
   try { nickAt = Number(JSON.parse(row[5] || '{}').nickAt) || 0; } catch (e) {}
   res.nick = String(row[1]);
   res.nickAt = nickAt;
+  // Своё свободное время из таблицы (только чтение): если на телефоне данные пропали,
+  // приложение диджея восстановит их отсюда
+  try {
+    const data = JSON.parse(row[5] || '{}');
+    const sets = cleanSets(data.sets || (data.busy ? {} : data));
+    res.mine = { sets, busy: cleanBusy(data.busy, sets) };
+  } catch (e) {}
   return res;
 }
 

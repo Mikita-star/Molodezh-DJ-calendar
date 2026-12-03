@@ -10,7 +10,10 @@
 <link rel="manifest" href="manifest.json">
 <link rel="apple-touch-icon" href="apple-touch-icon.png">
 <link rel="icon" type="image/png" href="icon-192.png">
-<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<!-- Скрипт Telegram лежит рядом с календарём: telegram.org в России бывает недоступен,
+     и тогда календарь висел на белом экране. Если копии вдруг нет — берём с telegram.org -->
+<script src="telegram-web-app.js"></script>
+<script>if (!window.Telegram) document.write('<script src="https://telegram.org/js/telegram-web-app.js"><\/script>');</script>
 <title>Молодежь DJ календарь</title>
 <style>
   :root {
@@ -753,8 +756,18 @@ const PUSHED_KEY = `mdjcal.pushedAt.v2.tg${TG_USER}`;
 let serverState = ''; // '', 'sending', 'ok', 'error'
 
 async function api(action, payload = {}) {
-  const res = await fetch(SERVER_URL, { method: 'POST', body: JSON.stringify({ action, initData: tg.initData, ...payload }) });
-  const data = await res.json();
+  // Если таблица не ответила за 25 секунд — считаем, что связи нет, а не висим бесконечно
+  const ctrl = window.AbortController ? new AbortController() : null;
+  const timer = ctrl && setTimeout(() => ctrl.abort(), 25000);
+  let data;
+  try {
+    const res = await fetch(SERVER_URL, { method: 'POST', body: JSON.stringify({ action, initData: tg.initData, ...payload }), signal: ctrl ? ctrl.signal : undefined });
+    data = await res.json();
+  } catch (e) {
+    throw new Error(e && e.name === 'AbortError' ? 'timeout' : 'network');
+  } finally {
+    clearTimeout(timer);
+  }
   setLocked(data.error === 'blocked');
   if (!data.ok) throw new Error(data.error || 'server');
   if (data.wipe) wipeAfterRemoval(String(data.wipe));
@@ -763,6 +776,7 @@ async function api(action, payload = {}) {
   if (Array.isArray(data.blocked)) setBlockedDays(data.blocked);
   if (data.daySlots && typeof data.daySlots === 'object') setDaySlotsMap(data.daySlots);
   if (data.clears && typeof data.clears === 'object') applyClears(data.clears);
+  if (action === 'hello') restoreFromServer(data.mine);
   return data;
 }
 
@@ -828,7 +842,24 @@ function applyClears(map) {
     state.clears[ds] = map[ds];
     seen = true;
   }
-  if (seen) { save(); renderAll(); }
+  // Только у себя: в таблице день уже очищен. Отправлять отсюда ничего нельзя — если данные
+  // на телефоне ещё не загрузились, ушёл бы пустой список и стёр бы отметки в таблице
+  if (seen) { storeLocal(); renderAll(); }
+}
+
+// На телефоне пусто, а в таблице есть отметки (данные на устройстве пропали) — берём из таблицы
+function restoreFromServer(mine) {
+  if (!mine || !mine.sets || typeof mine.sets !== 'object') return;
+  const empty = !Object.keys(state.sets).length && !Object.keys(state.busy || {}).length;
+  const remoteDays = Object.keys(mine.sets).length + (Array.isArray(mine.busy) ? mine.busy.length : 0);
+  if (!empty || !remoteDays || pushedAt() < (state.updatedAt || 0)) return;
+  state.sets = JSON.parse(JSON.stringify(mine.sets));
+  state.busy = {};
+  (mine.busy || []).forEach(ds => { if (!state.sets[ds]) state.busy[ds] = true; });
+  storeLocal();
+  renderAll();
+  cloudPushSoon();
+  toast('Отметки восстановлены из таблицы');
 }
 
 function setBlockedDays(list) {
@@ -866,8 +897,11 @@ function pushedAt() {
 }
 
 let serverTimer;
+// Пока при запуске не сверились с таблицей, сами ничего не отправляем: данные на телефоне
+// могли ещё не загрузиться, и в таблицу ушёл бы неполный список
+let serverChecked = false;
 function serverPushSoon() {
-  if (!serverReady()) return;
+  if (!serverReady() || !serverChecked) return;
   clearTimeout(serverTimer);
   serverTimer = setTimeout(serverPush, 1200);
 }
@@ -891,8 +925,13 @@ async function serverPush() {
 // При запуске: узнаём, админ ли это, и досылаем то, что не ушло в прошлый раз
 async function serverHello() {
   if (!serverReady()) return;
-  if (pushedAt() < (state.updatedAt || 0)) return serverPush();
-  try { setAdmin((await api('hello', { nick: nick() })).admin); } catch (e) {}
+  try {
+    if (pushedAt() < (state.updatedAt || 0)) return await serverPush();
+    try { setAdmin((await api('hello', { nick: nick() })).admin); } catch (e) {}
+  } finally {
+    serverChecked = true;
+    if (pushedAt() < (state.updatedAt || 0)) serverPushSoon(); // правки, сделанные во время проверки
+  }
 }
 
 // ---------- Админ-панель ----------
@@ -1772,8 +1811,11 @@ async function cloudWrite() {
 // Записи в облако идут строго по очереди
 let cloudQueue = Promise.resolve();
 let cloudTimer;
+// В облако Telegram пишем только после того, как прочитали его: иначе пустой телефон
+// перезаписал бы облако, где данные ещё есть
+let cloudLoaded = false;
 function cloudPushSoon() {
-  if (!cloud) return;
+  if (!cloud || !cloudLoaded) return;
   clearTimeout(cloudTimer);
   cloudTimer = setTimeout(() => {
     cloudQueue = cloudQueue.then(cloudWrite).catch(() => toast('Не удалось сохранить в облако Telegram', true));
@@ -1800,6 +1842,7 @@ async function cloudPull() {
   if (!cloud) return;
   let remote;
   try { remote = await cloudRead(); } catch (e) { return; } // облако недоступно — работаем с тем, что есть
+  cloudLoaded = true;
   let synced = false;
   try { synced = localStorage.getItem(SYNCED_KEY) === '1'; } catch (e) {}
   const localTime = state.updatedAt || 0;
@@ -1837,11 +1880,19 @@ if (tg) {
   fixControls();
   if (tg.onEvent) ['fullscreenChanged', 'contentSafeAreaChanged', 'safeAreaChanged'].forEach(ev => tg.onEvent(ev, fixControls));
 }
-cloudPull().then(serverHello).then(() => { if (tab === 'sched') loadSchedule(); });
+// Облако Telegram иногда не отвечает вовсе. Ждём его не дольше пары секунд, а потом всё равно
+// забираем свежие данные из таблицы. Если облако ответит позже — сверяемся с таблицей ещё раз.
+function cloudThenServer() {
+  let late = false;
+  const pulled = cloudPull().catch(() => {});
+  pulled.then(() => { if (late) serverHello(); });
+  return Promise.race([pulled, new Promise(r => setTimeout(() => { late = true; r(); }, 2500))]).then(serverHello);
+}
+cloudThenServer().then(() => { if (tab === 'sched') loadSchedule(); });
 // Вернулись в приложение (например, после правок на другом устройстве) — подтягиваем свежие данные
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState !== 'visible') return;
-  cloudPull().then(serverHello);
+  cloudThenServer();
   if (adminOpen) loadAdmin();
   if (tab === 'sched') loadSchedule();
 });
