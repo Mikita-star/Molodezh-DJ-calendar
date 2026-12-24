@@ -56,7 +56,7 @@ function handle(req, user) {
   const gone = admin ? null : findRemoved(id);
   if (gone && gone.blocked) return { ok: false, error: 'blocked' };
   if (gone && req.action === 'save' && String(req.wipeAck) === gone.stamp) {
-    unremove(id);
+    unremove(id);return {ok:true,admin};
   } else if (gone) {
     if (req.action === 'save') return { ok: true, admin, wipe: gone.stamp };
     const res = handle2(req, user, admin);
@@ -71,10 +71,8 @@ function handle2(req, user, admin) {
     ensureDj(user, req.nick);
     return withNick({ ok: true, admin }, user);
   }
-  if (req.action === 'save') {
-    saveDj(user, req.nick, req.sets, req.busy, Number(req.nickAt) || 0, req.clears);
-    return withNick({ ok: true, admin }, user);
-  }
+  if(req.action==='save')return {ok:false,error:'update_required'};
+  if(req.action==='sync11'||req.action==='history11')return protectedRequest_(req,user,admin);
   if (req.action === 'admin') {
     if (!admin) return { ok: false, error: 'forbidden' };
     return { ok: true, admin, djs: readDjs(), removed: readRemoved() };
@@ -97,7 +95,7 @@ function handle2(req, user, admin) {
   }
   if (req.action === 'clearday') {
     if (!admin) return { ok: false, error: 'forbidden' };
-    clearDay(req.date);
+    clearDay(req.date,String(user.id));
     return { ok: true, admin, djs: readDjs(), removed: readRemoved() };
   }
   if (req.action === 'unblock') {
@@ -178,6 +176,7 @@ const weekdayOf = ds => WEEKDAYS[new Date(ds + 'T12:00:00').getDay()];
 
 // Переписывает строки листа ниже заголовка; всё храним как текст, чтобы таблица не переделывала даты
 function writeRows(sh, rows, width) {
+  if(sh.getName()===SLOTS_SHEET)return putSummary_(sh,rows);
   if (sh.getLastRow() > 1) sh.getRange(2, 1, sh.getLastRow() - 1, width).clearContent();
   if (rows.length) {
     const range = sh.getRange(2, 1, rows.length, width);
@@ -204,54 +203,6 @@ function cleanBusy(busy, sets) {
     .filter((ds, i, all) => DATE_RE.test(ds) && !sets[ds] && all.indexOf(ds) === i).sort();
 }
 
-function saveDj(user, nick, sets, busy, nickAt, clearsAck) {
-  const lock = LockService.getScriptLock();
-  lock.waitLock(15000);
-  try {
-    const id = String(user.id);
-    const clean = cleanSets(sets);
-    const dj = djSheet();
-    const ids = dj.getRange(1, 1, dj.getLastRow(), 1).getValues().map(r => String(r[0]));
-    const at = ids.indexOf(id);
-    // В закрытые админом дни диджей ничего не меняет: оставляем то, что было.
-    // То же для очищенных дней, пока приложение диджея не узнало об очистке
-    const clears = readClears();
-    const ack = clearsAck && typeof clearsAck === 'object' ? clearsAck : {};
-    const blocked = readBlocked().concat(Object.keys(clears).filter(ds => (Number(ack[ds]) || 0) < clears[ds]));
-    if (blocked.length) {
-      let before = {};
-      try { const d = at > 0 ? JSON.parse(dj.getRange(at + 1, 6).getValue() || '{}') : {}; before = cleanSets(d.sets || (d.busy ? {} : d)); } catch (e) {}
-      blocked.forEach(ds => { if (before[ds]) clean[ds] = before[ds]; else delete clean[ds]; });
-    }
-    const off = cleanBusy(busy, clean);
-    const tgName = [user.first_name, user.last_name].filter(Boolean).join(' ');
-    // Ник, который админ поменял позже, чем диджей свой, не перезаписываем
-    let name = String(nick || '').trim().slice(0, 40) || tgName || id;
-    let savedNickAt = 0;
-    if (at > 0) {
-      const prev = dj.getRange(at + 1, 1, 1, 6).getValues()[0];
-      try { savedNickAt = Number(JSON.parse(prev[5] || '{}').nickAt) || 0; } catch (e) {}
-      if (savedNickAt && nickAt < savedNickAt) name = String(prev[1]);
-      else savedNickAt = Math.max(savedNickAt, nickAt);
-    }
-    const row = [id, name, tgName, user.username ? '@' + user.username : '', new Date(), JSON.stringify({ sets: clean, busy: off, nickAt: savedNickAt })];
-
-    // Лист «Диджеи»: одна строка на диджея
-    if (at > 0) dj.getRange(at + 1, 1, 1, row.length).setValues([row]);
-    else dj.appendRow(row);
-
-    // Лист «Свободное время»: по строке на каждый слот, удобно фильтровать и сортировать
-    const sl = slotsSheet();
-    const old = sl.getLastRow() > 1 ? sl.getRange(2, 1, sl.getLastRow() - 1, 5).getDisplayValues() : [];
-    const rows = old.filter(r => r[4] !== id);
-    Object.keys(clean).forEach(ds => clean[ds].forEach(slot => rows.push([ds, weekdayOf(ds), slot, name, id])));
-    off.forEach(ds => rows.push([ds, weekdayOf(ds), BUSY_LABEL, name, id]));
-    rows.sort((a, b) => a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : timeKey(a[2]) - timeKey(b[2]));
-    writeRows(sl, rows, 5);
-  } finally {
-    lock.releaseLock();
-  }
-}
 
 function readDjs() {
   const dj = djSheet();
@@ -539,7 +490,7 @@ function readClears() {
 }
 
 // Стирает свободное время всех диджеев на дату — в таблице сразу, у диджеев при следующем открытии
-function clearDay(ds) {
+function clearDay(ds,actor) {
   if (!DATE_RE.test(String(ds))) throw new Error('bad date');
   const lock = LockService.getScriptLock();
   lock.waitLock(15000);
@@ -547,14 +498,18 @@ function clearDay(ds) {
     const dj = djSheet();
     if (dj.getLastRow() > 1) {
       const range = dj.getRange(2, 6, dj.getLastRow() - 1, 1);
-      const vals = range.getValues().map(r => {
+      const ids=dj.getRange(2,1,dj.getLastRow()-1,1).getValues();
+      const log=archive_().getSheetByName('История'), first=log.getLastRow()+1, entries=[];
+      const vals = range.getValues().map((r,index) => {
         try {
           const d = JSON.parse(r[0] || '{}');
-          if (d.sets && d.sets[ds]) { delete d.sets[ds]; return [JSON.stringify(d)]; }
+          if (d.sets && d.sets[ds]) { entries.push([new Date().toISOString(),String(ids[index][0]),actor,ds,JSON.stringify(d.sets[ds]),'[]',String(Date.now()),'Подготовка']);delete d.sets[ds];return [JSON.stringify(d)]; }
         } catch (e) {}
         return [r[0]];
       });
-      range.setValues(vals);
+      append_(log,entries);SpreadsheetApp.flush();
+      range.setValues(vals);SpreadsheetApp.flush();
+      if(entries.length)log.getRange(first,8,entries.length,1).setValues(entries.map(()=>['Очистка']));
     }
     const sl = slotsSheet();
     if (sl.getLastRow() > 1) writeRows(sl, sl.getRange(2, 1, sl.getLastRow() - 1, 5).getDisplayValues()
@@ -565,4 +520,162 @@ function clearDay(ds) {
   } finally {
     lock.releaseLock();
   }
+}
+
+// Private history book. Run setup once as the owner, never from doPost.
+function setupHistory() {
+  const prop=PropertiesService.getScriptProperties(), main=SpreadsheetApp.getActiveSpreadsheet();
+  if(!prop.getProperty('HISTORY_BOOK')){
+    const book=SpreadsheetApp.create('DJ • Восстановление • '+main.getName());
+    book.getSheets()[0].setName('История').appendRow(['Время','Диджей','Автор','Дата','До','После','Версия','Действие']);
+    book.insertSheet('Копии').appendRow(['День','Диджей','Данные']);
+    prop.setProperty('HISTORY_BOOK',book.getId());
+  }
+  dailySnapshot();
+  if(!ScriptApp.getProjectTriggers().some(t=>t.getHandlerFunction()==='dailySnapshot'))
+    ScriptApp.newTrigger('dailySnapshot').timeBased().everyDays(1).atHour(5).inTimezone('Europe/Moscow').create();
+}
+function archive_(){
+  const id=PropertiesService.getScriptProperties().getProperty('HISTORY_BOOK');
+  if(!id||id===SpreadsheetApp.getActiveSpreadsheet().getId())throw Error('archive');
+  return SpreadsheetApp.openById(id);
+}
+function append_(sh,rows){
+  if(!rows.length)return;
+  const last=sh.getLastRow(),extra=last+rows.length-sh.getMaxRows();
+  if(extra>0)sh.insertRowsAfter(sh.getMaxRows(),extra);
+  sh.getRange(last+1,1,rows.length,rows[0].length).setNumberFormat('@').setValues(rows);
+}
+function dailySnapshot(){
+  const lock=LockService.getScriptLock();lock.waitLock(30000);
+  try{
+    const sh=archive_().getSheetByName('Копии'),day=Utilities.formatDate(new Date(),'Europe/Moscow','yyyy-MM-dd');
+    const profiles=djSheet().getDataRange().getValues().slice(1).filter(r=>r[0]);
+    const old=sh.getDataRange().getDisplayValues().slice(1);
+    const rows=profiles.filter(r=>!old.some(x=>x[0]===day&&x[1]===String(r[0]))).map(r=>[day,String(r[0]),JSON.stringify(decode_(r[5]).sets)]);
+    append_(sh,rows);SpreadsheetApp.flush();
+    const cutoff=Utilities.formatDate(new Date(Date.now()-29*86400000),'Europe/Moscow','yyyy-MM-dd');
+    let n=0;while(n<old.length&&DATE_RE.test(old[n][0])&&old[n][0]<cutoff)n++;
+    // Keep older backups intact until the owner explicitly approves rotation.
+  }finally{lock.releaseLock()}
+}
+function decode_(raw){
+  const x=JSON.parse(raw);
+  if(!x||typeof x!=='object'||Array.isArray(x))throw Error('invalid profile');
+  if(!x.sets&&Object.keys(x).some(k=>!DATE_RE.test(k)))throw Error('legacy profile');
+  const data=x.sets?x:{sets:x};
+  if(typeof data.sets!=='object'||Array.isArray(data.sets))throw Error('invalid sets');
+  data.rev=data.rev||{};return data;
+}
+function equal_(a,b){return JSON.stringify([...a].sort())===JSON.stringify([...b].sort())}
+function changes_(data,edits,clears,blocked,custom,stamp){
+  if(!Array.isArray(edits)||edits.length>1000)throw Error('edits');
+  const next=JSON.parse(JSON.stringify(data)),changed=[],conflicts=[],seen=new Set();
+  for(const e of edits){
+    const d=e.date;
+    if(!DATE_RE.test(d)||seen.has(d)||!Array.isArray(e.value)||!Array.isArray(e.before))throw Error('date');
+    seen.add(d);
+    const old=data.sets[d]||[],rev=data.rev[d]||0;
+    if(equal_(old,e.value))continue;
+    if(blocked.includes(d)||rev!==e.rev||!equal_(old,e.before)||(clears[d]||0)!==e.clear||
+       e.value.some(v=>!(custom[d]||ALL_SLOTS).includes(v))||new Set(e.value).size!==e.value.length){
+      conflicts.push(d);continue;
+    }
+    if(e.value.length)next.sets[d]=e.value;else delete next.sets[d];
+    next.rev[d]=stamp;
+    changed.push([d,JSON.stringify(old),JSON.stringify(e.value),String(stamp)]);
+  }
+  return {next,changed,conflicts};
+}
+function protectedRequest_(req,user,admin){
+  const actor=String(user.id),target=String(req.target||actor);
+  if(!/^\d+$/.test(target)||(!admin&&(target!==actor||req.action==='history11')))throw Error('forbidden');
+  const lock=LockService.getScriptLock();lock.waitLock(15000);
+  try{
+    if(findRemoved(target)||(!admin&&findRemoved(actor)))throw Error('blocked');
+    const dj=djSheet(),profiles=dj.getDataRange().getValues().slice(1);
+    const i=profiles.findIndex(r=>String(r[0])===target);
+    if(i<0)throw Error('open calendar');
+    const row=profiles[i],data=decode_(row[5]),clears=readClears(),blocked=readBlocked(),custom=readDaySlots();
+    const snapshot=x=>({sets:x.sets,rev:x.rev,clears});
+    if(req.action==='history11'){
+      const book=archive_(),log=book.getSheetByName('История');
+      const count=Math.min(log.getLastRow()-1,1500);
+      const events=count?log.getRange(log.getLastRow()-count+1,1,count,8).getDisplayValues().filter(r=>r[1]===target&&r[7]!=='Подготовка').reverse().slice(0,100):[];
+      const copies=book.getSheetByName('Копии').getDataRange().getDisplayValues().slice(1).filter(r=>r[1]===target).reverse().slice(0,30);
+      return {ok:true,events,copies,mine:snapshot(data)};
+    }
+    const stamp=Math.max(Date.now(),1+Math.max(0,...Object.values(data.rev)));
+    const {next,changed,conflicts}=changes_(data,req.edits,clears,blocked,custom,stamp);
+    if(conflicts.length)return {ok:true,admin,conflicts,mine:snapshot(data)};
+    const restoring=target!==actor||req.restore;
+    if(restoring&&!admin)throw Error('forbidden');
+    if(!restoring&&Number(req.nickAt)>(data.nickAt||0)){
+      const name=String(req.nick||'').trim().slice(0,40);
+      if(!name||name.startsWith('='))throw Error('nickname');
+      row[1]=name;next.nickAt=Number(req.nickAt);
+    }
+    const packed=JSON.stringify(next);
+    if(packed.length>49000)throw Error('profile size');
+    if(changed.length||next.nickAt!==data.nickAt||req.edits.length){
+      const sl=slotsSheet(),old=sl.getLastRow()>1?sl.getRange(2,1,sl.getLastRow()-1,5).getDisplayValues():[];
+      row[4]=new Date();row[5]=packed;
+      const plan=planSummary_(profiles,old,target,data.sets,new Set([...Object.keys(clears),...blocked]),custom);
+      let log,first;
+      if(changed.length){
+        log=archive_().getSheetByName('История');
+        first=log.getLastRow()+1;
+        append_(log,changed.map(c=>[new Date().toISOString(),target,actor,...c,'Подготовка']));
+        SpreadsheetApp.flush();
+      }
+      dj.getRange(i+2,1,1,6).setValues([row.slice(0,6)]);
+      SpreadsheetApp.flush();
+      if(log)log.getRange(first,8,changed.length,1).setValues(changed.map(()=>[restoring?'Возврат':'Правка']));
+      writeRows(sl,plan.rows,5);
+    }
+    return {ok:true,admin,mine:snapshot(next),nick:row[1],nickAt:next.nickAt||0};
+  }finally{lock.releaseLock()}
+}
+
+function putSummary_(sh,rows){
+ const n=Math.max(sh.getLastRow()-1,rows.length);
+ if(!n)return;
+ const extra=n+1-sh.getMaxRows();
+ if(extra>0)sh.insertRowsAfter(sh.getMaxRows(),extra);
+ const range=sh.getRange(2,1,n,5);
+ if(range.getFormulas().some(r=>r.some(Boolean)))throw Error('Формулы в сводке');
+ const values=rows.map(r=>r.map(String));
+ if(values.some(r=>r.length!==5||r.some(v=>/^\s*=/.test(v))))throw Error('Формат сводки');
+ while(values.length<n)values.push(['','','','','']);
+ range.setNumberFormat('@').setValues(values);
+ SpreadsheetApp.flush();
+ if(JSON.stringify(range.getDisplayValues())!==JSON.stringify(values))throw Error('Сводка не прошла проверку');
+}
+function planSummary_(profiles,old,id,previous,held,custom){
+ const key=r=>JSON.stringify([String(r[4]),r[0],r[2]]);
+ const present=new Set(old.map(key)),seen=new Set(),ids=new Set();
+ const rows=old.filter(r=>r[4]!==id&&r.some(Boolean));
+ let repaired=0,review=0;
+ for(const [raw,nick,,,stamp,json] of profiles){
+  const who=String(raw);if(!who)continue;
+  if(ids.has(who))throw Error('Повтор ID');ids.add(who);
+  const obj=decode_(json),sets=obj.sets;
+  const push=(date,slot)=>{
+   const row=[date,weekdayOf(date),slot,String(nick),who],k=key(row);
+   if(seen.has(k))return;seen.add(k);
+   if(who!==id&&present.has(k))return;
+   const fresh=who===id&&!(previous[date]||[]).includes(slot);
+   if(!present.has(k)&&!fresh&&(held.has(date)||!(custom[date]||ALL_SLOTS).includes(slot))){review++;return;}
+   if(who!==id)repaired++;
+   rows.push(row);
+  };
+  for(const [date,list] of Object.entries(sets)){
+   if(!DATE_RE.test(date)||!Array.isArray(list))throw Error('Формат дат');
+   for(const slot of list){if(!SLOT_RE.test(slot))throw Error('Формат слота');push(date,slot);}
+  }
+  for(const date of cleanBusy(obj.busy,sets))push(date,BUSY_LABEL);
+ }
+ if(!ids.has(id))throw Error('Нет профиля');
+ rows.sort((a,b)=>a[0]<b[0]?-1:a[0]>b[0]?1:timeKey(a[2])-timeKey(b[2]));
+ return {rows,repaired,review};
 }
