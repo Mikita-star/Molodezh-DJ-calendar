@@ -542,6 +542,7 @@ function renderSelectBar() {
 
 // busy — день целиком закрыт; free — открыты все слоты; clear — без отметок
 function applyPicked(mode) {
+  if(!confirmBatch11([...picked]))return;
   const n = picked.size;
   picked.forEach(ds => setDay(ds, mode === 'free' ? slotsFor(ds) : [], mode === 'busy'));
   setSelecting(false);
@@ -560,6 +561,7 @@ $('selClear').onclick = () => applyPicked('clear');
 const BLOCKED_TEXT = 'Администратор временно закрыл этот день — отметить время пока нельзя';
 
 function openDay(ds) {
+  const openedBase=sync.base;
   if (blockedDays.has(ds)) { toast('🔒 ' + BLOCKED_TEXT); return; }
   const chosen = new Set(state.sets[ds] || []);
   let busy = !!state.busy[ds];
@@ -599,6 +601,7 @@ function openDay(ds) {
   drawBusy();
   $('dCancel').onclick = closeModal;
   $('dSave').onclick = () => {
+    if(openedBase!==sync.base&&((openedBase?.rev[ds]||0)!==(sync.base?.rev[ds]||0)||!same11(openedBase?.sets[ds]||[],sync.base?.sets[ds]||[]))){closeModal();return toast('Дата обновилась. Открой её ещё раз.',true)}
     setDay(ds, busy ? [] : slotsFor(ds).filter(s => chosen.has(s)), busy);
     save();
     closeModal();
@@ -607,6 +610,7 @@ function openDay(ds) {
 
 // Записывает день: либо свободные слоты, либо «занят весь день», либо ничего
 function setDay(ds, slots, busy) {
+  stage11(ds,busy?[]:slots);
   if (slots.length && !busy) state.sets[ds] = slots;
   else delete state.sets[ds];
   if (busy) state.busy[ds] = true;
@@ -725,6 +729,7 @@ function openPeriod() {
     if (!all.length) { toast('Проверь даты периода', true); return; }
     if (!list.length) { toast('🔒 Все эти дни администратор временно закрыл', true); return; }
     if (mode !== 'off' && !picked.size) { toast('Выбери хотя бы один слот', true); return; }
+    if(!confirmBatch11(list))return;
     let changed = 0;
     list.forEach(ds => {
       const before = JSON.stringify([state.sets[ds], state.busy[ds]]);
@@ -770,13 +775,13 @@ async function api(action, payload = {}) {
   }
   setLocked(data.error === 'blocked');
   if (!data.ok) throw new Error(data.error || 'server');
-  if (data.wipe) wipeAfterRemoval(String(data.wipe));
-  if (data.nick && (data.nickAt || 0) > (state.settings.nickAt || 0)) adoptNick(data.nick, data.nickAt);
+  if (data.wipe) await wipeAfterRemoval(String(data.wipe));
+  if (!payload.target && data.nick && (data.nickAt || 0) > (state.settings.nickAt || 0)) adoptNick(data.nick, data.nickAt);
   if (Array.isArray(data.weekends)) setExtraWeekends(data.weekends);
   if (Array.isArray(data.blocked)) setBlockedDays(data.blocked);
   if (data.daySlots && typeof data.daySlots === 'object') setDaySlotsMap(data.daySlots);
   if (data.clears && typeof data.clears === 'object') applyClears(data.clears);
-  if (action === 'hello') restoreFromServer(data.mine);
+  if(action==='hello'&&data.wipe)serverPushSoon();
   return data;
 }
 
@@ -804,7 +809,7 @@ async function wipeAfterRemoval(stamp) {
   wiping = true;
   try {
     if (localStorage.getItem(WIPED_KEY) !== stamp) {
-      state.sets = {};
+      sync={base:null,pending:{}};persist11();state.sets = {};
       state.busy = {};
       save();
       try { localStorage.setItem(WIPED_KEY, stamp); } catch (e) {}
@@ -848,19 +853,6 @@ function applyClears(map) {
 }
 
 // На телефоне пусто, а в таблице есть отметки (данные на устройстве пропали) — берём из таблицы
-function restoreFromServer(mine) {
-  if (!mine || !mine.sets || typeof mine.sets !== 'object') return;
-  const empty = !Object.keys(state.sets).length && !Object.keys(state.busy || {}).length;
-  const remoteDays = Object.keys(mine.sets).length + (Array.isArray(mine.busy) ? mine.busy.length : 0);
-  if (!empty || !remoteDays || pushedAt() < (state.updatedAt || 0)) return;
-  state.sets = JSON.parse(JSON.stringify(mine.sets));
-  state.busy = {};
-  (mine.busy || []).forEach(ds => { if (!state.sets[ds]) state.busy[ds] = true; });
-  storeLocal();
-  renderAll();
-  cloudPushSoon();
-  toast('Отметки восстановлены из таблицы');
-}
 
 function setBlockedDays(list) {
   const next = [...new Set(list)].sort();
@@ -871,6 +863,7 @@ function setBlockedDays(list) {
 }
 
 function renderServerStatus() {
+  if(serverReady())return syncStatus11();
   const el = $('serverStatus');
   el.className = 'status';
   if (!tg || !tg.initData) {
@@ -892,49 +885,130 @@ function renderServerStatus() {
   }
 }
 
-function pushedAt() {
-  try { return Number(localStorage.getItem(PUSHED_KEY)) || 0; } catch (e) { return 0; }
-}
-
 let serverTimer;
-// Пока при запуске не сверились с таблицей, сами ничего не отправляем: данные на телефоне
-// могли ещё не загрузиться, и в таблицу ушёл бы неполный список
-let serverChecked = false;
-function serverPushSoon() {
-  if (!serverReady() || !serverChecked) return;
-  clearTimeout(serverTimer);
-  serverTimer = setTimeout(serverPush, 1200);
+const syncKey=STORAGE_KEY+'.changes11';
+let sync=(()=>{try{const v=JSON.parse(localStorage.getItem(syncKey));if(v?.pending)return v}catch(e){}return {pending:{},base:null}})();
+let running=false,again=false,notice='',retry=0;
+function persist11(){
+ try{localStorage.setItem(syncKey,JSON.stringify(sync))}catch(e){toast('Устройство не сохранило очередь. Не закрывай календарь.',true)}
+}
+function edit11(base,date,value){
+ return {date,value,before:base?.sets[date]||[],rev:base?.rev[date]||0,clear:base?.clears[date]||0};
+}
+function stage11(date,value){
+ if(!serverReady())return;
+ const prev=sync.pending[date]||edit11(sync.base,date,value);
+ sync.pending[date]={...prev,value:[...value]};
+ persist11();
+}
+function same11(a,b){return JSON.stringify([...a].sort())===JSON.stringify([...b].sort())}
+function accept11(base,sent,conflicts){
+ const first=!sync.base;
+ if(first){
+   for(const [date,value] of Object.entries(state.sets)){
+     if(!sync.pending[date]&&!same11(value,base.sets[date]||[]))
+       sync.pending[date]={...edit11(base,date,value),review:true};
+   }
+ }
+ sync.base=base;
+ state.sets=JSON.parse(JSON.stringify(base.sets));
+ for(const [date,q] of Object.entries(sync.pending)){
+   const current=base.sets[date]||[];
+   if(same11(q.value,current)){delete sync.pending[date];continue}
+   const previous=sent.find(x=>x.date===date);
+   if(previous&&!conflicts.length&&same11(current,previous.value))
+     Object.assign(q,edit11(base,date,q.value));
+   if(conflicts.includes(date)||!same11(q.before,current)||q.rev!==(base.rev[date]||0)||q.clear!==(base.clears[date]||0)||blockedDays.has(date))q.review=true;
+   if(q.value.length)state.sets[date]=q.value;else delete state.sets[date];
+ }
+ for(const d of Object.keys(state.sets))delete state.busy[d];
+ persist11();storeLocal();renderAll();
+}
+function syncStatus11(){
+ const el=$('serverStatus'),items=Object.values(sync.pending),review=items.filter(q=>q.review);
+ el.className='status'+(notice||review.length?' err':'');
+ el.textContent=notice||(review.length?'Нужно сверить даты · '+review.length:items.length?'Ждут отправки · '+items.length:running?'Сверяю с таблицей…':sync.base?'✓ Сверено с таблицей':'Ожидаю связь с таблицей');
+ const btn=(label,fn)=>{const b=document.createElement('button');b.className='btn small';b.textContent=label;b.onclick=fn;el.append(' ',b)};
+ if(notice)btn('Повторить',serverHello);
+ if(review.length)btn('Сравнить',()=>resolve11(review[0].date));
+}
+function resolve11(date){
+ const q=sync.pending[date],base=sync.base;
+ if(!q||!base)return;
+ const remote=base.sets[date]||[];
+ openModal('<h3>'+esc(date)+'</h3><p>На сервере — '+esc(remote.join(', ')||'нет свободных часов')+'</p><p>На устройстве — '+esc(q.value.join(', ')||'нет свободных часов')+'</p><button class="btn" id="remote11">Оставить серверный вариант</button> '+(blockedDays.has(date)?'День закрыт':'<button class="btn primary" id="local11">Отправить мой вариант</button>'));
+ const choose=local=>{
+  closeModal();if(sync.base!==base||sync.pending[date]!==q)return syncStatus11();
+  if(local)sync.pending[date]=edit11(base,date,q.value);
+  else delete sync.pending[date];
+  accept11(base,[],[]);serverHello();
+ };
+ $('remote11').onclick=()=>choose(false);
+ if($('local11'))$('local11').onclick=()=>choose(true);
+}
+function serverPushSoon(){
+ if(!serverReady())return;
+ clearTimeout(serverTimer);serverTimer=setTimeout(serverHello,900);
+}
+async function serverHello(){
+ if(!serverReady())return;
+ if(running){again=true;return}
+ running=true;notice='';syncStatus11();
+ try{
+   const hello=await api('hello',{nick:nick()});
+   if(hello.wipe||wiping)return;
+   setAdmin(hello.admin);
+   const sent=sync.base?Object.values(sync.pending).filter(q=>!q.review).map(q=>({...q})): [];
+   const res=await api('sync11',{edits:sent,nick:nick(),nickAt:state.settings.nickAt||0});
+   if(!res.mine?.rev||!res.mine.clears)throw Error('version');
+   accept11(res.mine,sent,res.conflicts||[]);
+   if(Object.values(sync.pending).some(q=>!q.review))again=true;
+   retry=0;
+ }catch(e){
+   notice='Нет подтверждения от сервера. Изменения остались на устройстве.';
+   if(retry++<3)setTimeout(serverHello,5000*retry);
+ }finally{running=false;syncStatus11();if(again){again=false;serverPushSoon()}}
+}
+window.addEventListener('online',serverHello);
+function confirmBatch11(dates){
+ const count=dates.filter(d=>state.sets[d]?.length).length;
+ return count<2||window.confirm('Могут измениться свободные часы за '+count+' дн. Продолжить?');
+}
+async function history11(dj){
+ try{
+ const h=await api('history11',{target:dj.id});
+ const choices=[];
+ const add=(label,sets)=>{
+  const changes=Object.entries(sets).filter(([date,value])=>!same11(h.mine.sets[date]||[],value));
+  return '<p>'+esc(label)+'</p>'+changes.map(([d,v])=>{
+    const i=choices.push(edit11(h.mine,d,v))-1;
+    return '<label style="display:block;padding:8px"><input type="checkbox" data-choice="'+i+'"> '+esc(d)+' · '+esc((h.mine.sets[d]||[]).join(', ')||'пусто')+' → '+esc(v.join(', ')||'пусто')+'</label>';
+  }).join('');
+ };
+ const events=h.events.map(r=>add(r[0].slice(0,16).replace('T',' ')+' UTC · '+r[7]+' · ID '+r[2]+' · '+r[3]+' · '+(JSON.parse(r[4]).join(', ')||'пусто')+' → '+(JSON.parse(r[5]).join(', ')||'пусто'),{[r[3]]:JSON.parse(r[4])})).join('');
+ const options=h.copies.map((r,i)=>'<option value="'+i+'">'+esc(r[0])+'</option>').join('');
+ openModal('<h3>Восстановление · '+djLabel(dj)+'</h3><p>Отметь нужные даты. Слева текущие часы, справа вариант для возврата.</p><select id="source11"><option value="">Последние правки</option>'+options+'</select><div id="rows11" style="max-height:42vh;overflow:auto"></div><button class="btn" id="cancel11">Закрыть</button> <button class="btn primary" id="restore11">Вернуть выбранное</button>');
+ $('cancel11').onclick=closeModal;
+ const draw=()=>{
+  const idx=$('source11').value;
+  $('rows11').innerHTML=idx===''?(events||'Пока нет записей'):add('Копия · '+h.copies[idx][0],JSON.parse(h.copies[idx][2]));
+ };
+ $('source11').onchange=draw;draw();
+ $('restore11').onclick=async()=>{
+  const edits=[...$('rows11').querySelectorAll('input:checked')].map(el=>choices[el.dataset.choice]);
+  if(!edits.length||new Set(edits.map(e=>e.date)).size!==edits.length)return toast('Выбери один вариант на каждую дату',true);
+  if(!confirm('Вернуть выбранные часы за '+edits.length+' дн. для '+dj.nick+'?'))return;
+  $('restore11').disabled=true;
+  try{
+   const r=await api('sync11',{target:dj.id,restore:true,edits});closeModal();
+   if(r.conflicts?.length)toast('Даты изменились или закрыты. Открой историю заново.',true);
+   else toast('Даты восстановлены');
+   loadAdmin();serverHello();
+  }catch(e){closeModal();toast('Возврат не подтверждён. Сверь даты.',true)}
+ };
+ }catch(e){toast('Не удалось открыть историю',true)}
 }
 
-async function serverPush() {
-  const stamp = state.updatedAt || 0;
-  serverState = 'sending';
-  renderServerStatus();
-  try {
-    // Админу уходит только свободное время; занятые дни остаются в личном календаре
-    const res = await api('save', { nick: nick(), sets: state.sets, nickAt: state.settings.nickAt || 0, clears: state.clears || {} });
-    try { localStorage.setItem(PUSHED_KEY, String(stamp)); } catch (e) {}
-    serverState = 'ok';
-    setAdmin(res.admin);
-  } catch (e) {
-    serverState = 'error';
-  }
-  renderServerStatus();
-}
-
-// При запуске: узнаём, админ ли это, и досылаем то, что не ушло в прошлый раз
-async function serverHello() {
-  if (!serverReady()) return;
-  try {
-    if (pushedAt() < (state.updatedAt || 0)) return await serverPush();
-    try { setAdmin((await api('hello', { nick: nick() })).admin); } catch (e) {}
-  } finally {
-    serverChecked = true;
-    if (pushedAt() < (state.updatedAt || 0)) serverPushSoon(); // правки, сделанные во время проверки
-  }
-}
-
-// ---------- Админ-панель ----------
 const ADMIN_KEY = `mdjcal.isAdmin.tg${TG_USER}`;
 let isAdminUser = (() => { try { return localStorage.getItem(ADMIN_KEY) === '1'; } catch (e) { return false; } })();
 let adminOpen = false;
@@ -1070,7 +1144,7 @@ function renderManage(djs) {
       ${djs.map(dj => `
         <div class="manage-row">
           <div class="who"><b>${djLabel(dj)}</b><span>${esc(dj.username || dj.tgName || '')} · ID ${esc(dj.id)}</span></div>
-          <button class="btn small" data-rename="${esc(dj.id)}">Ник</button>
+          <button class="btn small" data-history="${esc(dj.id)}">История</button><button class="btn small" data-rename="${esc(dj.id)}">Ник</button>
           ${dj.admin ? '<span class="muted" style="font-size:13px;width:72px;text-align:center">админ</span>' : `<button class="btn small danger-line" data-remove="${esc(dj.id)}">Удалить</button>`}
         </div>`).join('') || `<div class="muted" style="margin-top:6px">${adminLoading ? '' : 'Пока никого нет'}</div>`}
     </div>
@@ -1083,6 +1157,7 @@ function renderManage(djs) {
           <button class="btn small" data-unblock="${esc(r.id)}">Разблокировать</button>
         </div>`).join('')}
     </div>` : ''}`;
+  $('adminManage').querySelectorAll('[data-history]').forEach(b=>b.onclick=()=>history11(djs.find(d=>d.id===b.dataset.history)));
   $('adminManage').querySelectorAll('[data-rename]').forEach(b => b.onclick = () => openRename(djs.find(dj => dj.id === b.dataset.rename)));
   $('adminManage').querySelectorAll('[data-remove]').forEach(b => b.onclick = () => openRemove(djs.find(dj => dj.id === b.dataset.remove)));
   $('adminManage').querySelectorAll('[data-unblock]').forEach(b => b.onclick = () => openUnblock(adminRemoved.find(r => r.id === b.dataset.unblock)));
@@ -1823,44 +1898,18 @@ function cloudPushSoon() {
 }
 
 // Первая синхронизация на устройстве объединяет его данные с облаком, чтобы ничего не потерять
-function mergeStates(a, b) {
-  const [newer, older] = (a.updatedAt || 0) >= (b.updatedAt || 0) ? [a, b] : [b, a];
-  const res = JSON.parse(JSON.stringify(newer));
-  res.busy = res.busy || {};
-  for (const ds in older.sets) {
-    if (res.busy[ds]) continue;
-    const all = new Set([...(res.sets[ds] || []), ...older.sets[ds]]);
-    res.sets[ds] = slotsFor(ds).filter(s => all.has(s));
+async function cloudPull(){
+ if(!cloud)return;
+ try{
+  const remote=await cloudRead();
+  cloudLoaded=true;
+  if(remote&&!sync.base&&!Object.keys(sync.pending).length){
+   if(!Object.keys(state.sets).length)state.sets=remote.data.sets||{};
+   if(!Object.keys(state.busy).length)state.busy=remote.data.busy||{};
+   if(!state.settings.nick)state.settings=remote.data.settings||state.settings;
+   storeLocal();applyTheme();renderAll();
   }
-  for (const ds in older.busy || {}) if (older.busy[ds] && !res.sets[ds]) res.busy[ds] = true;
-  if (!res.settings.nick && older.settings && older.settings.nick) res.settings.nick = older.settings.nick;
-  return res;
-}
-
-// Потом — побеждает более свежая версия
-async function cloudPull() {
-  if (!cloud) return;
-  let remote;
-  try { remote = await cloudRead(); } catch (e) { return; } // облако недоступно — работаем с тем, что есть
-  cloudLoaded = true;
-  let synced = false;
-  try { synced = localStorage.getItem(SYNCED_KEY) === '1'; } catch (e) {}
-  const localTime = state.updatedAt || 0;
-  if (!remote) {
-    cloudPushSoon();
-  } else if (!synced) {
-    state = mergeStates(state, remote.data);
-    applyTheme();
-    save();
-  } else if ((remote.meta.updatedAt || 0) > localTime) {
-    state = remote.data;
-    storeLocal();
-    applyTheme();
-    renderAll();
-  } else if (localTime > (remote.meta.updatedAt || 0)) {
-    cloudPushSoon();
-  }
-  try { localStorage.setItem(SYNCED_KEY, '1'); } catch (e) {}
+ }catch(e){}
 }
 
 applyTheme();
@@ -1898,7 +1947,7 @@ document.addEventListener('visibilitychange', () => {
 });
 
 // Установка на экран «Домой»: офлайн-режим и просьба не удалять данные
-if ('serviceWorker' in navigator && location.protocol !== 'file:') {
+if (SERVER_URL && 'serviceWorker' in navigator && location.protocol !== 'file:') {
   navigator.serviceWorker.register('sw.js').catch(() => {});
 }
 if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
